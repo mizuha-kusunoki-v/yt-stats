@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from . import collect, config, db, flavor, notify, report, xdraft, youtube
+from . import analytics, collect, config, db, flavor, notify, report, xdraft, youtube
 
 log = logging.getLogger("yt-stats")
 cfg = config.load()
@@ -45,7 +45,9 @@ def _read(fn, *args):
 
 def _safe_error(e: Exception) -> str:
     # APIキー等が混ざらないよう、既知の例外以外は型名だけ出す
-    return str(e) if isinstance(e, youtube.YouTubeError) else type(e).__name__
+    if isinstance(e, (youtube.YouTubeError, analytics.AnalyticsError)):
+        return str(e)
+    return type(e).__name__
 
 
 def owner_only():
@@ -70,6 +72,18 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
 
 # ---- 日次レポート ---------------------------------------------------------
 
+def _analytics_brief() -> str | None:
+    """日次レポートに付ける Analytics の要点。失敗しても本体のレポートは出すので、None を返す。"""
+    try:
+        data = analytics.fetch_brief(cfg.db_path, dt.datetime.now(cfg.tz).date())
+        return report.build_analytics_brief(data)
+    except analytics.NotConfigured:
+        return None  # 未設定なら何も付けない
+    except Exception as e:  # noqa: BLE001
+        log.warning("daily analytics skipped: %s", _safe_error(e))
+        return None
+
+
 @tasks.loop(time=dt.time(hour=cfg.report_hour, minute=cfg.report_minute, tzinfo=cfg.tz))
 async def daily_report():
     channel = client.get_channel(cfg.report_channel_id) or await client.fetch_channel(
@@ -77,7 +91,8 @@ async def daily_report():
     )
     try:
         await asyncio.to_thread(collect.collect_once, cfg)
-        text = await asyncio.to_thread(_read, report.build_daily_report)
+        brief = await asyncio.to_thread(_analytics_brief)
+        text = await asyncio.to_thread(_read, report.build_daily_report, 5, brief)
     except Exception as e:  # noqa: BLE001
         log.exception("daily collect failed")
         await channel.send(flavor.ERROR.format(reason=_safe_error(e)))
@@ -263,6 +278,27 @@ async def collect_now(interaction: discord.Interaction):
         return
     text = await asyncio.to_thread(_read, report.build_summary)
     await interaction.followup.send(text, ephemeral=True)
+
+
+@tree.command(name="analytics", description="YouTube Analytics (視聴時間・維持率・流入元など)")
+@app_commands.describe(days="何日間を見るか (7〜90)")
+@owner_only()
+async def analytics_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 7, 90] = 28):
+    await interaction.response.defer(ephemeral=True)
+    today = dt.datetime.now(cfg.tz).date()
+    try:
+        data = await asyncio.to_thread(analytics.fetch, cfg.db_path, days, today)
+    except analytics.NotConfigured:
+        await interaction.followup.send(flavor.ANALYTICS_NOT_CONFIGURED, ephemeral=True)
+        return
+    except analytics.AuthExpired:
+        await interaction.followup.send(flavor.ANALYTICS_AUTH_EXPIRED, ephemeral=True)
+        return
+    except Exception as e:  # noqa: BLE001
+        log.exception("analytics failed")
+        await interaction.followup.send(flavor.ANALYTICS_ERROR.format(reason=_safe_error(e)), ephemeral=True)
+        return
+    await interaction.followup.send(report.build_analytics(data), ephemeral=True)
 
 
 if __name__ == "__main__":

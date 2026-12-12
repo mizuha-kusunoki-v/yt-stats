@@ -54,3 +54,14 @@ X_VIDEO = "🎬 新しい動画を公開しました\n{title}\n{url}"
 DRAFT_HEADER = "📝 X用の下書き（{label}）"
 DRAFT_LABELS = {"teaser": "配信予定", "live": "配信開始", "video": "新着動画"}
 DRAFT_OPEN = "👉 [Xの投稿画面を開く]({link})"
+
+# ---- YouTube Analytics ------------------------------------------------------
+ANALYTICS_NOT_CONFIGURED = (
+    "⚠️ 主よ、Analytics の認証がまだなのである。tools/get_analytics_token.py を実行し、"
+    "できた analytics_token.json を data/ に置かれよ。"
+)
+ANALYTICS_AUTH_EXPIRED = (
+    "⚠️ 主よ、Analytics の認可が切れてしまったのである。"
+    "tools/get_analytics_token.py をもう一度実行し、新しい analytics_token.json を data/ に置かれよ。"
+)
+ANALYTICS_ERROR = "⚠️ 吾輩、Analytics の取得に失敗したのである。申し訳ない…: {reason}"

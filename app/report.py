@@ -96,9 +96,14 @@ def build_summary(conn, top: int = 5) -> str:
     return "\n".join(lines)
 
 
-def build_daily_report(conn, top: int = 5) -> str:
-    """日次投稿用。数字の部分は build_summary と同じで、前後に使い魔の口上を付ける。"""
+def build_daily_report(conn, top: int = 5, analytics_text: str | None = None) -> str:
+    """日次投稿用。数字の部分は build_summary と同じで、前後に使い魔の口上を付ける。
+
+    analytics_text があれば、数字の下に Analytics の要点を付ける。
+    """
     summary = build_summary(conn, top)
+    if analytics_text:
+        summary += "\n\n" + analytics_text
     cur = db.channel_latest(conn)
     if cur is None:
         return summary
@@ -155,3 +160,105 @@ def build_chart(conn, metric: str, days: int) -> bytes | None:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
     return buf.getvalue()
+
+
+# ---- YouTube Analytics (OAuth) -------------------------------------------
+
+def _pct_change(cur, prev) -> str:
+    if cur is None or not prev:
+        return "比較なし"
+    return f"{(cur - prev) / prev * 100:+.1f}%"
+
+
+def _dur(seconds) -> str:
+    if seconds is None:
+        return "-"
+    s = int(round(seconds))
+    return f"{s // 60}分{s % 60:02d}秒"
+
+
+def build_analytics_brief(data: dict) -> str:
+    """日次レポートに付ける、Analytics の要点 (数行)。"""
+    from . import analytics
+
+    cur, prev = data["cur"], data["prev"]
+    views = cur["views"]
+    lines = [f"📈 Analytics ({data['start']}〜{data['end']} / 前の{data['days']}日間と比較)"]
+    lines.append(f"視聴回数: {_num(views)}  ({_pct_change(views, prev['views'])})")
+    m, pm = cur["estimatedMinutesWatched"], prev["estimatedMinutesWatched"]
+    hours = None if m is None else m / 60
+    prev_hours = None if pm is None else pm / 60
+    lines.append(
+        f"総再生時間: {'-' if hours is None else f'{hours:,.1f}'} 時間  ({_pct_change(hours, prev_hours)})"
+    )
+    apv, apv_prev = cur["averageViewPercentage"], prev["averageViewPercentage"]
+    if apv is not None:
+        diff = "比較なし" if apv_prev is None else f"{apv - apv_prev:+.1f}pt"
+        lines.append(f"平均視聴率: {apv:.1f}%  ({diff})")
+    gained, lost = cur["subscribersGained"], cur["subscribersLost"]
+    if gained is not None and lost is not None:
+        lines.append(f"登録者の純増: {_signed(gained - lost)}  (+{gained:,} / -{lost:,})")
+    if data["sources"] and views:
+        tops = []
+        for r in data["sources"]:
+            name = analytics.TRAFFIC_LABELS.get(r["insightTrafficSourceType"], r["insightTrafficSourceType"])
+            tops.append(f"{name} {(r.get('views') or 0) / views * 100:.0f}%")
+        lines.append("流入元: " + " / ".join(tops))
+    return "\n".join(lines)
+
+
+def build_analytics(data: dict) -> str:
+    """analytics.fetch の結果を、Discord に出す文章にする。"""
+    from . import analytics  # 循環import回避と、未使用時の読み込み省略
+
+    cur, prev = data["cur"], data["prev"]
+    lines = [
+        f"📈 YouTube Analytics ({data['start']}〜{data['end']} / {data['days']}日間)",
+        f"前の期間: {data['prev_start']}〜{data['prev_end']} と比較",
+        "",
+    ]
+    views = cur["views"]
+    lines.append(f"視聴回数: {_num(views)}  ({_pct_change(views, prev['views'])})")
+    m = cur["estimatedMinutesWatched"]
+    hours = None if m is None else m / 60
+    prev_hours = None if prev["estimatedMinutesWatched"] is None else prev["estimatedMinutesWatched"] / 60
+    lines.append(
+        f"総再生時間: {'-' if hours is None else f'{hours:,.1f}'} 時間  ({_pct_change(hours, prev_hours)})"
+    )
+    lines.append(
+        f"平均視聴時間: {_dur(cur['averageViewDuration'])}  "
+        f"({_pct_change(cur['averageViewDuration'], prev['averageViewDuration'])})"
+    )
+    apv, apv_prev = cur["averageViewPercentage"], prev["averageViewPercentage"]
+    if apv is None:
+        lines.append("平均視聴率: -")
+    else:
+        diff = "比較なし" if apv_prev is None else f"{apv - apv_prev:+.1f}pt"
+        lines.append(f"平均視聴率: {apv:.1f}%  ({diff})")
+    gained, lost = cur["subscribersGained"], cur["subscribersLost"]
+    if gained is not None and lost is not None:
+        lines.append(f"登録者: +{gained:,} / -{lost:,}  (純増 {_signed(gained - lost)})")
+
+    total_views = sum(r.get("views") or 0 for r in data["sources"]) or None
+    if data["sources"]:
+        lines += ["", "🔎 流入元 (視聴回数)"]
+        for i, r in enumerate(data["sources"], 1):
+            name = analytics.TRAFFIC_LABELS.get(r["insightTrafficSourceType"], r["insightTrafficSourceType"])
+            v = r.get("views") or 0
+            share = f" ({v / views * 100:.1f}%)" if views else ""
+            lines.append(f"{i}. {name}: {v:,}{share}")
+        if total_views and views and total_views < views:
+            lines.append("(上位のみ表示。割合は全体の視聴回数に対するものです)")
+
+    if data["subscribed"]:
+        sv = {r["subscribedStatus"]: r.get("views") or 0 for r in data["subscribed"]}
+        s_total = sum(sv.values())
+        if s_total:
+            parts = []
+            for key, label in analytics.SUBSCRIBED_LABELS.items():
+                if key in sv:
+                    parts.append(f"{label} {sv[key] / s_total * 100:.1f}%")
+            lines += ["", "👥 視聴者の内訳 (視聴回数ベース)", " / ".join(parts)]
+
+    lines += ["", "※ 直近1〜3日は集計が確定しておらず、少なめに出ることがあります"]
+    return "\n".join(lines)
