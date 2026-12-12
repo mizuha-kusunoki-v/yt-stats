@@ -1,0 +1,157 @@
+"""DB の内容から、Discord に出すテキストとグラフを作る。"""
+import io
+import random
+from datetime import date, timedelta
+
+from . import db, flavor
+
+TITLES = {"subscribers": "Subscribers", "views": "Total views"}
+
+
+def _iso(d: date) -> str:
+    return d.isoformat()
+
+
+def _num(n) -> str:
+    return "-" if n is None else f"{n:,}"
+
+
+def _signed(n) -> str:
+    if n is None:
+        return "-"
+    if n == 0:
+        return "±0"
+    return f"+{n:,}" if n > 0 else f"{n:,}"
+
+
+def _short(title: str, limit: int = 40) -> str:
+    return title if len(title) <= limit else title[: limit - 1] + "…"
+
+
+def _prev_row(conn, latest: str, days: int):
+    """latest の days 日前以前で最も新しい行。無ければ最古の行 (latest 自身は除く)。
+
+    戻り値は (行, 実際の日数差)。比較できなければ (None, 0)。
+    """
+    target = _iso(date.fromisoformat(latest) - timedelta(days=days))
+    row = db.channel_on_or_before(conn, target)
+    if row is None:
+        row = db.channel_earliest(conn)
+        if row is None or row["date"] >= latest:
+            return None, 0
+    span = (date.fromisoformat(latest) - date.fromisoformat(row["date"])).days
+    return row, span
+
+
+def _delta(cur, prev, key):
+    if prev is None or cur[key] is None or prev[key] is None:
+        return None
+    return cur[key] - prev[key]
+
+
+def _day_label(span: int) -> str:
+    return "前日比" if span == 1 else f"{span}日前比"
+
+
+def _week_label(span: int) -> str:
+    return "7日間" if span == 7 else f"直近{span}日間"
+
+
+def _growth_lines(conn, latest: str, base: str, limit: int) -> list[str]:
+    rows = [r for r in db.video_growth(conn, latest, base, limit) if r["delta"] > 0]
+    if not rows:
+        return ["(期間中に再生数が増えた動画はありません)"]
+    return [
+        f"{i}. {_short(r['title'])}  {_signed(r['delta'])} (累計 {_num(r['views'])})"
+        for i, r in enumerate(rows, 1)
+    ]
+
+
+def build_summary(conn, top: int = 5) -> str:
+    cur = db.channel_latest(conn)
+    if cur is None:
+        return "まだデータがありません。/collect で最初の収集を実行してください。"
+    latest = cur["date"]
+    d1, s1 = _prev_row(conn, latest, 1)
+    d7, s7 = _prev_row(conn, latest, 7)
+
+    lines = [f"📊 YouTube統計 ({latest} 時点)"]
+    for label, key in (("登録者数", "subscribers"), ("総再生数", "views"), ("公開動画数", "videos")):
+        if d1 is None:
+            cmp_text = "比較データなし"
+        else:
+            cmp_text = f"{_day_label(s1)} {_signed(_delta(cur, d1, key))}"
+            if d7 is not None and s7 != s1:
+                cmp_text += f" / {_week_label(s7)} {_signed(_delta(cur, d7, key))}"
+        lines.append(f"{label}: {_num(cur[key])}  ({cmp_text})")
+
+    if d7 is not None:
+        lines += ["", f"🔥 {_week_label(s7)}で再生数が伸びた動画 TOP{top}"]
+        lines += _growth_lines(conn, latest, d7["date"], top)
+    else:
+        lines += ["", "履歴が1日分しかないため、比較は明日以降に表示されます。"]
+
+    if cur["subscribers"] is not None and cur["subscribers"] >= 1000:
+        lines += ["", "※ 登録者数は1,000人を超えると上位3桁に丸められます (YouTubeの仕様)"]
+    return "\n".join(lines)
+
+
+def build_daily_report(conn, top: int = 5) -> str:
+    """日次投稿用。数字の部分は build_summary と同じで、前後に使い魔の口上を付ける。"""
+    summary = build_summary(conn, top)
+    cur = db.channel_latest(conn)
+    if cur is None:
+        return summary
+    rng = random.Random(cur["date"])  # 同じ日なら同じ口上になる
+    comments = []
+    d1, _ = _prev_row(conn, cur["date"], 1)
+    if d1 is not None:
+        sub = _delta(cur, d1, "subscribers")
+        if sub is not None:
+            pool = flavor.SUBS_UP if sub > 0 else flavor.SUBS_DOWN if sub < 0 else flavor.SUBS_FLAT
+            comments.append(rng.choice(pool).format(n=f"{abs(sub):,}"))
+        new_videos = _delta(cur, d1, "videos")
+        if new_videos is not None and new_videos > 0:
+            comments.append(rng.choice(flavor.NEW_VIDEO).format(n=new_videos))
+    parts = [rng.choice(flavor.INTROS), "", summary]
+    if comments:
+        parts += ["", *comments]
+    parts += ["", rng.choice(flavor.OUTROS)]
+    return "\n".join(parts)
+
+
+def build_video_ranking(conn, days: int, limit: int = 10) -> str:
+    cur = db.channel_latest(conn)
+    if cur is None:
+        return "まだデータがありません。"
+    latest = cur["date"]
+    base, span = _prev_row(conn, latest, days)
+    if base is None:
+        return "履歴が1日分しかないため、比較は明日以降に表示されます。"
+    lines = [f"🎬 {_week_label(span) if span != days else f'{days}日間'}で再生数が伸びた動画 TOP{limit}"]
+    lines += _growth_lines(conn, latest, base["date"], limit)
+    return "\n".join(lines)
+
+
+def build_chart(conn, metric: str, days: int) -> bytes | None:
+    """折れ線グラフ(PNG)。点が2つ未満なら None。ラベルは文字化け回避のため英語。"""
+    latest = db.channel_latest(conn)
+    if latest is None:
+        return None
+    since = _iso(date.fromisoformat(latest["date"]) - timedelta(days=days))
+    rows = [r for r in db.channel_series(conn, since) if r[metric] is not None]
+    if len(rows) < 2:
+        return None
+
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(8, 4))
+    ax = fig.subplots()
+    ax.plot([date.fromisoformat(r["date"]) for r in rows], [r[metric] for r in rows],
+            marker="o", linewidth=2)
+    ax.set_title(f"{TITLES[metric]} (last {days} days)")
+    ax.grid(True, alpha=0.3)
+    fig.autofmt_xdate()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+    return buf.getvalue()
