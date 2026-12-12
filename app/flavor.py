@@ -65,3 +65,9 @@ ANALYTICS_AUTH_EXPIRED = (
     "tools/get_analytics_token.py をもう一度実行し、新しい analytics_token.json を data/ に置かれよ。"
 )
 ANALYTICS_ERROR = "⚠️ 吾輩、Analytics の取得に失敗したのである。申し訳ない…: {reason}"
+
+# 日次レポートの Analytics 欄
+ANALYTICS_VIEWS_SURGE = "視聴が大きく伸びておる。主よ、これは追い風であるぞ。"
+# 取得に失敗したとき、日次レポートの末尾に添える1行
+REPORT_ANALYTICS_REAUTH = "⚠️ 主よ、Analytics は認証が要るのである。tools/get_analytics_token.py を実行されよ。"
+REPORT_ANALYTICS_ERROR = "⚠️ 吾輩、Analytics は取得できなんだ: {reason}"

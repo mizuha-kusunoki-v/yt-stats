@@ -44,6 +44,10 @@ class Config:
     x_draft_channel_id: int = 0
     x_draft_events: tuple = ()
     x_hashtags: str = ""
+    # 日次レポートの Analytics 欄 (既定はオフ)
+    analytics_in_report: bool = False
+    analytics_report_days: int = 7
+    analytics_lag_days: int = 3
 
 
 def load(require_discord: bool = True) -> Config:
@@ -75,4 +79,7 @@ def load(require_discord: bool = True) -> Config:
             if e.strip() in ("teaser", "live", "video")
         ),
         x_hashtags=_get("X_HASHTAGS", required=False),
+        analytics_in_report=_get_int("ANALYTICS_IN_REPORT", 0) == 1,
+        analytics_report_days=max(1, _get_int("ANALYTICS_REPORT_DAYS", 7)),
+        analytics_lag_days=max(1, _get_int("ANALYTICS_LAG_DAYS", 3)),
     )

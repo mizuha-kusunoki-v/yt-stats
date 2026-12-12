@@ -96,17 +96,38 @@ def build_summary(conn, top: int = 5) -> str:
     return "\n".join(lines)
 
 
-def build_daily_report(conn, top: int = 5, analytics_text: str | None = None) -> str:
+DISCORD_LIMIT = 2000
+
+
+def build_daily_report(
+    conn, top: int = 5, analytics_data: dict | None = None, analytics_note: str | None = None
+) -> str:
     """日次投稿用。数字の部分は build_summary と同じで、前後に使い魔の口上を付ける。
 
-    analytics_text があれば、数字の下に Analytics の要点を付ける。
+    analytics_data があれば締めの口上の前に Analytics の要点を、analytics_note があれば末尾に1行を足す。
+    2,000文字を超えるときは、流入元 → 一言 → 欄全体の順に削る。統計部分は削らない。
     """
+    head, tail = _daily_parts(conn, top)
+    blocks = [None]
+    if analytics_data:
+        shown = len(analytics_data["sources"])
+        blocks = [build_analytics_brief(analytics_data, n) for n in range(shown, -1, -1)]
+        blocks += [build_analytics_brief(analytics_data, 0, comment=False), None]
+    for block in blocks:
+        text = "\n".join([*head, *(["", block] if block else []), *tail])
+        if len(text) + (len(analytics_note) + 2 if analytics_note else 0) <= DISCORD_LIMIT:
+            break
+    if analytics_note and len(text) + len(analytics_note) + 2 <= DISCORD_LIMIT:
+        text += "\n\n" + analytics_note
+    return text
+
+
+def _daily_parts(conn, top: int) -> tuple[list[str], list[str]]:
+    """Analytics 欄の前に置く行と、後ろ (締めの口上) の行。"""
     summary = build_summary(conn, top)
-    if analytics_text:
-        summary += "\n\n" + analytics_text
     cur = db.channel_latest(conn)
     if cur is None:
-        return summary
+        return [summary], []
     rng = random.Random(cur["date"])  # 同じ日なら同じ口上になる
     comments = []
     d1, _ = _prev_row(conn, cur["date"], 1)
@@ -121,8 +142,7 @@ def build_daily_report(conn, top: int = 5, analytics_text: str | None = None) ->
     parts = [rng.choice(flavor.INTROS), "", summary]
     if comments:
         parts += ["", *comments]
-    parts += ["", rng.choice(flavor.OUTROS)]
-    return "\n".join(parts)
+    return parts, ["", rng.choice(flavor.OUTROS)]
 
 
 def build_video_ranking(conn, days: int, limit: int = 10) -> str:
@@ -177,13 +197,13 @@ def _dur(seconds) -> str:
     return f"{s // 60}分{s % 60:02d}秒"
 
 
-def build_analytics_brief(data: dict) -> str:
+def build_analytics_brief(data: dict, max_sources: int = 3, comment: bool = True) -> str:
     """日次レポートに付ける、Analytics の要点 (数行)。"""
     from . import analytics
 
     cur, prev = data["cur"], data["prev"]
     views = cur["views"]
-    lines = [f"📈 Analytics ({data['start']}〜{data['end']} / 前の{data['days']}日間と比較)"]
+    lines = [f"📈 Analytics ({data['start']}〜{data['end']:%m-%d} / 前の{data['days']}日間と比較)"]
     lines.append(f"視聴回数: {_num(views)}  ({_pct_change(views, prev['views'])})")
     m, pm = cur["estimatedMinutesWatched"], prev["estimatedMinutesWatched"]
     hours = None if m is None else m / 60
@@ -198,12 +218,14 @@ def build_analytics_brief(data: dict) -> str:
     gained, lost = cur["subscribersGained"], cur["subscribersLost"]
     if gained is not None and lost is not None:
         lines.append(f"登録者の純増: {_signed(gained - lost)}  (+{gained:,} / -{lost:,})")
-    if data["sources"] and views:
+    if data["sources"][:max_sources] and views:
         tops = []
-        for r in data["sources"]:
+        for r in data["sources"][:max_sources]:
             name = analytics.TRAFFIC_LABELS.get(r["insightTrafficSourceType"], r["insightTrafficSourceType"])
             tops.append(f"{name} {(r.get('views') or 0) / views * 100:.0f}%")
         lines.append("流入元: " + " / ".join(tops))
+    if comment and views is not None and prev["views"] and (views - prev["views"]) / prev["views"] >= 0.2:
+        lines.append(flavor.ANALYTICS_VIEWS_SURGE)
     return "\n".join(lines)
 
 

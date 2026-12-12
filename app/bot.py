@@ -72,16 +72,37 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
 
 # ---- 日次レポート ---------------------------------------------------------
 
-def _analytics_brief() -> str | None:
-    """日次レポートに付ける Analytics の要点。失敗しても本体のレポートは出すので、None を返す。"""
+ANALYTICS_TIMEOUT = 60
+
+
+async def _report_analytics() -> tuple[dict | None, str | None]:
+    """日次レポート用の (Analytics のデータ, 失敗の1行)。例外は外に出さない。"""
+    if not cfg.analytics_in_report:
+        return None, None
     try:
-        data = analytics.fetch_brief(cfg.db_path, dt.datetime.now(cfg.tz).date())
-        return report.build_analytics_brief(data)
-    except analytics.NotConfigured:
-        return None  # 未設定なら何も付けない
+        today = dt.datetime.now(cfg.tz).date()
+        data = await asyncio.wait_for(
+            asyncio.to_thread(
+                analytics.fetch, cfg.db_path, cfg.analytics_report_days, today,
+                top_sources=3, lag=cfg.analytics_lag_days,
+            ),
+            ANALYTICS_TIMEOUT,
+        )
+        report.build_analytics_brief(data)  # 整形できないデータも、ここで失敗扱いにする
+        return data, None
+    except (analytics.NotConfigured, analytics.AuthExpired) as e:
+        log.warning("daily analytics skipped: %s", type(e).__name__)
+        return None, flavor.REPORT_ANALYTICS_REAUTH
     except Exception as e:  # noqa: BLE001
-        log.warning("daily analytics skipped: %s", _safe_error(e))
-        return None
+        reason = " ".join(_safe_error(e).split())[:200]
+        log.warning("daily analytics skipped: %s", reason)
+        return None, flavor.REPORT_ANALYTICS_ERROR.format(reason=reason)
+
+
+async def _daily_text() -> str:
+    """DB の最新状態から、日次レポートの全文を作る (収集はしない)。"""
+    data, note = await _report_analytics()
+    return await asyncio.to_thread(_read, report.build_daily_report, 5, data, note)
 
 
 @tasks.loop(time=dt.time(hour=cfg.report_hour, minute=cfg.report_minute, tzinfo=cfg.tz))
@@ -91,8 +112,7 @@ async def daily_report():
     )
     try:
         await asyncio.to_thread(collect.collect_once, cfg)
-        brief = await asyncio.to_thread(_analytics_brief)
-        text = await asyncio.to_thread(_read, report.build_daily_report, 5, brief)
+        text = await _daily_text()
     except Exception as e:  # noqa: BLE001
         log.exception("daily collect failed")
         await channel.send(flavor.ERROR.format(reason=_safe_error(e)))
@@ -278,6 +298,14 @@ async def collect_now(interaction: discord.Interaction):
         return
     text = await asyncio.to_thread(_read, report.build_summary)
     await interaction.followup.send(text, ephemeral=True)
+
+
+@tree.command(name="report", description="日次レポートの全文を確認 (投稿せず、自分にだけ表示)")
+@owner_only()
+async def report_preview(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    text = await _daily_text()
+    await interaction.followup.send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
 
 @tree.command(name="analytics", description="YouTube Analytics (視聴時間・維持率・流入元など)")

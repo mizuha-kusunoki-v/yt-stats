@@ -155,36 +155,13 @@ def _totals(path: str, start: date, end: date) -> dict:
     return {k: row.get(k) for k in TOTAL_KEYS}
 
 
-def fetch_brief(db_path: str, today: date, days: int = 7, lag: int = 2, top_sources: int = 3) -> dict:
-    """日次レポート用の軽量版。終わりを lag 日前にずらして、未確定分の影響を減らす。
-
-    クエリは 合計(今期・前期) と 流入元 の3本だけ。
-    """
-    path = token_path(db_path)
-    end = today - timedelta(days=lag)
-    start = end - timedelta(days=days - 1)
-    prev_end = start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=days - 1)
-    cur = _totals(path, start, end)
-    prev = _totals(path, prev_start, prev_end)
-    sources = _query(
-        path, dimensions="insightTrafficSourceType", metrics="views,estimatedMinutesWatched",
-        sort="-views", maxResults=top_sources, startDate=start.isoformat(), endDate=end.isoformat(),
-    )
-    return {
-        "start": start, "end": end, "days": days,
-        "prev_start": prev_start, "prev_end": prev_end,
-        "cur": cur, "prev": prev, "sources": sources,
-    }
-
-
-def fetch(db_path: str, days: int, today: date, top_sources: int = 6) -> dict:
-    """直近 days 日 (昨日まで) と、その1つ前の同じ長さの期間を比較できる形で返す。
+def fetch(db_path: str, days: int, today: date, top_sources: int = 6, lag: int = 1) -> dict:
+    """直近 days 日 (終了日は today の lag 日前。既定は昨日まで) と、その1つ前の同じ長さの期間を比較できる形で返す。
 
     Analytics は直近1〜3日が確定前のことがあるので、最新の数日は少なめに出る場合がある。
     """
     path = token_path(db_path)
-    end = today - timedelta(days=1)
+    end = today - timedelta(days=lag)
     start = end - timedelta(days=days - 1)
     prev_end = start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=days - 1)
